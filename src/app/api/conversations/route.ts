@@ -35,9 +35,16 @@ const CONVERSATION_FIELDS = `
   u.id AS user_id,
   u.username,
   u.email,
-  (SELECT content FROM messages m
+  COALESCE(NULLIF((SELECT content FROM messages m
     WHERE m.conversation_id = c.id
-    ORDER BY m.sent_at DESC LIMIT 1) AS last_message,
+    ORDER BY m.sent_at DESC LIMIT 1), (
+      SELECT '📎 ' || a.filename
+      FROM messages m
+      JOIN message_attachments a ON a.message_id = m.id
+      WHERE m.conversation_id = c.id
+      ORDER BY m.sent_at DESC, a.id
+      LIMIT 1
+    ), '') AS last_message,
   (SELECT COUNT(*) FROM messages m
     WHERE m.conversation_id = c.id
       AND m.sender_id <> me.user_id

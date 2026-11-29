@@ -65,3 +65,11 @@ CREATE TABLE IF NOT EXISTS messages (
 
 -- Индекс для быстрого получения сообщений по диалогу
 CREATE INDEX idx_messages_conversation ON messages(conversation_id);
+
+Для существующей базы примените SQL-миграцию с новыми функциями мессенджера:
+
+```powershell
+psql -h 127.0.0.1 -p 5432 -U postgres -d matrix -f scripts/migrations/2026-11-28-messenger-features.sql
+```
+
+Файлы сообщений хранятся в PostgreSQL; максимальный размер одного вложения — 10 МБ.

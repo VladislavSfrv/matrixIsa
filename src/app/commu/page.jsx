@@ -32,12 +32,20 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
+import Image from "next/image";
 
 import {
   FiMessageCircle,
   FiArrowLeft,
   FiSearch,
   FiSend,
+  FiPaperclip,
+  FiSmile,
+  FiMoreHorizontal,
+  FiEdit2,
+  FiTrash2,
+  FiCornerUpRight,
+  FiX,
   FiUser, // Профиль
   FiRss, // Лента
   FiPhone, // Звонки
@@ -91,6 +99,9 @@ const commuMenu = [
   { label: "Финуслуги", icon: FiCreditCard },
 ];
 
+const emojiOptions = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+const maxAttachmentSize = 10 * 1024 * 1024;
+
 export default function Commu() {
   const [messagesAuthStatus, setMessagesAuthStatus] = useState("unknown");
   const [activeMenuItem, setActiveMenuItem] = useState(null);
@@ -102,6 +113,14 @@ export default function Commu() {
   // Сообщения
   const [messages, setMessages] = useState([]);
   const [messageText, setMessageText] = useState("");
+  const [selectedAttachment, setSelectedAttachment] = useState(null);
+  const [editingMessageId, setEditingMessageId] = useState(null);
+  const [editingMessageText, setEditingMessageText] = useState("");
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [forwardMessageId, setForwardMessageId] = useState(null);
+  const [forwardTargetId, setForwardTargetId] = useState("");
+  const [peerTyping, setPeerTyping] = useState(false);
+  const [peerLastSeen, setPeerLastSeen] = useState(null);
 
   // Поиск пользователей
   const [userSearch, setUserSearch] = useState("");
@@ -117,6 +136,61 @@ export default function Commu() {
   const [error, setError] = useState("");
 
   const messagesEndRef = useRef(null);
+  const shouldAutoScrollRef = useRef(true);
+  const composerRef = useRef(null);
+  const attachmentInputRef = useRef(null);
+  const lastTypingSentAtRef = useRef(0);
+  const messageActionRefs = useRef(new Map());
+  const longPressTimerRef = useRef(null);
+
+  const clearMessageLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const openMessageActions = (messageId) => {
+    clearMessageLongPress();
+    if (editingMessageId === messageId) {
+      return;
+    }
+
+    const actions = messageActionRefs.current.get(messageId);
+    if (actions) {
+      actions.open = true;
+    }
+  };
+
+  useEffect(
+    () => () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const updateTypingStatus = useCallback(
+    (isTyping) => {
+      if (!activeConversation) {
+        return;
+      }
+
+      fetch(`/api/conversations/${activeConversation.conversation_id}/typing`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isTyping }),
+      }).then((response) => {
+        if (!response.ok) {
+          throw new Error("Сервер отклонил обновление статуса набора текста");
+        }
+      }).catch((error) => {
+        console.error("Не удалось обновить статус набора текста", error);
+      });
+    },
+    [activeConversation],
+  );
 
   // =====================================
   // Загрузка списка диалогов
@@ -171,6 +245,8 @@ export default function Commu() {
       const data = await response.json();
 
       setMessages(data.messages || []);
+      setPeerTyping(Boolean(data.presence?.is_typing));
+      setPeerLastSeen(data.presence?.last_seen || null);
       setError("");
     } catch (error) {
       console.error(error);
@@ -316,10 +392,11 @@ export default function Commu() {
       }
 
       // Открываем переписку
+      shouldAutoScrollRef.current = true;
       setActiveConversation(conversation);
 
       setMessages([]);
-      setMessageText("");
+      resetComposer();
 
       // Очищаем поиск
       setUserSearch("");
@@ -364,6 +441,8 @@ export default function Commu() {
 
         if (!cancelled) {
           setMessages(data.messages || []);
+          setPeerTyping(Boolean(data.presence?.is_typing));
+          setPeerLastSeen(data.presence?.last_seen || null);
           setError("");
         }
       } catch (error) {
@@ -399,10 +478,189 @@ export default function Commu() {
   // =====================================
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({
-      behavior: "smooth",
-    });
+    if (shouldAutoScrollRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
+    }
   }, [messages]);
+
+  const handleComposerChange = (event) => {
+    const value = event.target.value;
+    setMessageText(value);
+
+    event.target.style.height = "auto";
+    event.target.style.height = `${Math.min(event.target.scrollHeight, 144)}px`;
+
+    if (!value.trim()) {
+      lastTypingSentAtRef.current = 0;
+      updateTypingStatus(false);
+    } else if (Date.now() - lastTypingSentAtRef.current >= 1000) {
+      lastTypingSentAtRef.current = Date.now();
+      updateTypingStatus(true);
+    }
+  };
+
+  const handleComposerKeyDown = (event) => {
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.nativeEvent.isComposing
+    ) {
+      event.preventDefault();
+      event.currentTarget.form?.requestSubmit();
+    }
+  };
+
+  const handleAttachmentSelect = (event) => {
+    const file = event.target.files?.[0] || null;
+    if (file && file.size > maxAttachmentSize) {
+      setSelectedAttachment(null);
+      setError("Максимальный размер файла — 10 МБ");
+      event.target.value = "";
+      return;
+    }
+
+    setSelectedAttachment(file);
+    setError("");
+  };
+
+  const resetComposer = useCallback(() => {
+    setMessageText("");
+    setSelectedAttachment(null);
+    setEmojiPickerOpen(false);
+    if (attachmentInputRef.current) {
+      attachmentInputRef.current.value = "";
+    }
+    if (composerRef.current) {
+      composerRef.current.style.height = "auto";
+    }
+  }, []);
+
+  const insertEmoji = (emoji) => {
+    setMessageText((current) => `${current}${emoji}`);
+    updateTypingStatus(true);
+    setEmojiPickerOpen(false);
+    composerRef.current?.focus();
+  };
+
+  const saveEditedMessage = async (messageId) => {
+    try {
+      const response = await fetch(
+        `/api/conversations/${activeConversation.conversation_id}/messages/${messageId}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: editingMessageText }),
+        },
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось изменить сообщение");
+      }
+
+      setEditingMessageId(null);
+      setEditingMessageText("");
+      await loadMessages(activeConversation.conversation_id);
+    } catch (error) {
+      console.error(error);
+      setError(error.message || "Не удалось изменить сообщение");
+    }
+  };
+
+  const deleteMessage = async (messageId) => {
+    if (!window.confirm("Удалить это сообщение?")) {
+      return;
+    }
+
+    try {
+      const response = await fetch(
+        `/api/conversations/${activeConversation.conversation_id}/messages/${messageId}`,
+        { method: "DELETE" },
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось удалить сообщение");
+      }
+
+      await loadMessages(activeConversation.conversation_id);
+      await loadConversations();
+    } catch (error) {
+      console.error(error);
+      setError(error.message || "Не удалось удалить сообщение");
+    }
+  };
+
+  const toggleReaction = async (messageId, emoji) => {
+    try {
+      const response = await fetch(
+        `/api/conversations/${activeConversation.conversation_id}/messages/${messageId}/reactions`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ emoji }),
+        },
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось добавить реакцию");
+      }
+
+      await loadMessages(activeConversation.conversation_id);
+    } catch (error) {
+      console.error(error);
+      setError(error.message || "Не удалось добавить реакцию");
+    }
+  };
+
+  const togglePinnedMessage = async (message) => {
+    try {
+      const response = await fetch(
+        `/api/conversations/${activeConversation.conversation_id}/messages/${message.id}/pin`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pinned: !message.is_pinned }),
+        },
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось изменить закрепление");
+      }
+
+      await loadMessages(activeConversation.conversation_id);
+    } catch (error) {
+      console.error(error);
+      setError(error.message || "Не удалось изменить закрепление");
+    }
+  };
+
+  const forwardMessage = async () => {
+    if (!forwardMessageId || !forwardTargetId) {
+      return;
+    }
+
+    try {
+      const response = await fetch(
+        `/api/conversations/${activeConversation.conversation_id}/messages/${forwardMessageId}/forward`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            targetConversationId: Number(forwardTargetId),
+          }),
+        },
+      );
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Не удалось переслать сообщение");
+      }
+
+      setForwardMessageId(null);
+      setForwardTargetId("");
+    } catch (error) {
+      console.error(error);
+      setError(error.message || "Не удалось переслать сообщение");
+    }
+  };
 
   // =====================================
   // Отправка сообщения
@@ -413,7 +671,7 @@ export default function Commu() {
 
     const content = messageText.trim();
 
-    if (!content || !activeConversation || sending) {
+    if ((!content && !selectedAttachment) || !activeConversation || sending) {
       return;
     }
 
@@ -421,16 +679,17 @@ export default function Commu() {
       setSending(true);
       setError("");
 
+      const formData = new FormData();
+      formData.append("content", content);
+      if (selectedAttachment) {
+        formData.append("attachment", selectedAttachment);
+      }
+
       const response = await fetch(
         `/api/conversations/${activeConversation.conversation_id}/messages`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            content,
-          }),
+          body: formData,
         },
       );
 
@@ -440,7 +699,11 @@ export default function Commu() {
         throw new Error(data.error || "Не удалось отправить сообщение");
       }
 
-      setMessageText("");
+      resetComposer();
+      lastTypingSentAtRef.current = 0;
+      updateTypingStatus(false);
+
+      shouldAutoScrollRef.current = true;
 
       await loadMessages(activeConversation.conversation_id);
       await loadConversations();
@@ -457,19 +720,73 @@ export default function Commu() {
   // Открытие существующего диалога
   // =====================================
 
-  const openConversation = (conversation) => {
+  const openConversation = useCallback((conversation) => {
+    updateTypingStatus(false);
+    resetComposer();
+    shouldAutoScrollRef.current = true;
     setActiveConversation(conversation);
     setMessages([]);
+    setPeerTyping(false);
+    setPeerLastSeen(null);
+    setEditingMessageId(null);
+    setForwardMessageId(null);
     setError("");
-  };
+  }, [resetComposer, updateTypingStatus]);
+
+  useEffect(() => {
+    const requestedConversationId = Number(
+      new URLSearchParams(window.location.search).get("conversation"),
+    );
+    if (
+      !requestedConversationId ||
+      Number(activeConversation?.conversation_id) === requestedConversationId
+    ) {
+      return;
+    }
+
+    const conversation = conversations.find(
+      (item) => Number(item.conversation_id) === requestedConversationId,
+    );
+    if (conversation) {
+      openConversation(conversation);
+    }
+  }, [conversations, activeConversation, openConversation]);
+
+  useEffect(() => {
+    const handleConversationSelect = (event) => {
+      const conversation = conversations.find(
+        (item) =>
+          Number(item.conversation_id) ===
+          Number(event.detail?.conversationId),
+      );
+      if (conversation) openConversation(conversation);
+    };
+
+    window.addEventListener(
+      "matrix:open-conversation",
+      handleConversationSelect,
+    );
+    return () =>
+      window.removeEventListener(
+        "matrix:open-conversation",
+        handleConversationSelect,
+      );
+  }, [conversations, openConversation]);
 
   // =====================================
   // Возврат к списку диалогов
   // =====================================
 
   const backToConversations = () => {
+    updateTypingStatus(false);
+    resetComposer();
+    shouldAutoScrollRef.current = true;
     setActiveConversation(null);
     setMessages([]);
+    setPeerTyping(false);
+    setPeerLastSeen(null);
+    setEditingMessageId(null);
+    setForwardMessageId(null);
     setError("");
 
     loadConversations();
@@ -487,6 +804,10 @@ export default function Commu() {
       conversation.email.toLowerCase().includes(value)
     );
   });
+  const pinnedMessage = messages.find((message) => message.is_pinned);
+  const peerLastSeenAt = peerLastSeen ? new Date(peerLastSeen).getTime() : 0;
+  const peerIsOnline =
+    peerLastSeenAt > 0 && Date.now() - peerLastSeenAt < 30_000;
 
   // =====================================
   // JSX
@@ -715,13 +1036,50 @@ export default function Commu() {
 
                   <div>
                     <strong>{activeConversation.username}</strong>
-                    <span>{activeConversation.email}</span>
+                    <span className={peerTyping ? styles.typingIndicator : ""}>
+                      {peerTyping
+                        ? "печатает..."
+                        : peerIsOnline
+                          ? "В сети"
+                          : peerLastSeen
+                            ? "Был(а) недавно"
+                            : activeConversation.email}
+                    </span>
                   </div>
                 </div>
 
                 {/* История сообщений */}
 
-                <div className={styles.chatMessages}>
+                {pinnedMessage && (
+                  <button
+                    type="button"
+                    className={styles.pinnedBanner}
+                    onClick={() =>
+                      document
+                        .getElementById(`message-${pinnedMessage.id}`)
+                        ?.scrollIntoView({ behavior: "smooth", block: "center" })
+                    }
+                  >
+                    <span>Закреплено</span>
+                    <strong>
+                      {pinnedMessage.content ||
+                        pinnedMessage.attachments?.[0]?.filename ||
+                        "Вложение"}
+                    </strong>
+                  </button>
+                )}
+
+                <div
+                  className={styles.chatMessages}
+                  onScroll={(event) => {
+                    const element = event.currentTarget;
+                    shouldAutoScrollRef.current =
+                      element.scrollHeight -
+                        element.scrollTop -
+                        element.clientHeight <
+                      80;
+                  }}
+                >
                   {loadingMessages && messages.length === 0 && (
                     <div className={styles.chatEmpty}>
                       Загрузка сообщений...
@@ -741,23 +1099,239 @@ export default function Commu() {
                   {messages.map((message) => (
                     <div
                       key={message.id}
+                      id={`message-${message.id}`}
                       className={`${styles.messageRow} ${
                         message.is_mine ? styles.messageRowMine : ""
                       }`}
                     >
-                      <div className={styles.messageBubble}>
-                        <p>{message.content}</p>
+                      <div
+                        className={styles.messageBubble}
+                        onPointerDown={(event) => {
+                          if (event.pointerType !== "touch") {
+                            return;
+                          }
 
-                        <time>
-                          {new Date(message.created_at).toLocaleTimeString(
-                            "ru-RU",
-                            {
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            },
+                          clearMessageLongPress();
+                          longPressTimerRef.current = window.setTimeout(() => {
+                            longPressTimerRef.current = null;
+                            openMessageActions(message.id);
+                          }, 550);
+                        }}
+                        onPointerUp={clearMessageLongPress}
+                        onPointerMove={clearMessageLongPress}
+                        onPointerCancel={clearMessageLongPress}
+                        onContextMenu={(event) => {
+                          if (window.matchMedia("(hover: none)").matches) {
+                            event.preventDefault();
+                            openMessageActions(message.id);
+                          }
+                        }}
+                      >
+                        {message.is_forwarded && (
+                          <span className={styles.forwardedLabel}>
+                            Пересланное сообщение
+                          </span>
+                        )}
+
+                        {editingMessageId === message.id ? (
+                          <div className={styles.messageEditForm}>
+                            <textarea
+                              value={editingMessageText}
+                              maxLength={10_000}
+                              onChange={(event) =>
+                                setEditingMessageText(event.target.value)
+                              }
+                              aria-label="Редактировать сообщение"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => saveEditedMessage(message.id)}
+                              disabled={!editingMessageText.trim()}
+                            >
+                              Сохранить
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMessageId(null);
+                                setEditingMessageText("");
+                              }}
+                            >
+                              Отмена
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            {message.content && <p>{message.content}</p>}
+
+                            {message.attachments?.map((attachment) => {
+                              const attachmentUrl = `/api/conversations/${activeConversation.conversation_id}/attachments/${attachment.id}`;
+                              const isImage =
+                                attachment.contentType?.startsWith("image/") &&
+                                !attachment.contentType.includes("svg");
+
+                              return (
+                                <a
+                                  key={attachment.id}
+                                  className={styles.messageAttachment}
+                                  href={attachmentUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  download={!isImage}
+                                >
+                                  {isImage ? (
+                                    <Image
+                                      src={attachmentUrl}
+                                      alt={attachment.filename}
+                                      width={280}
+                                      height={240}
+                                      unoptimized
+                                      loading="lazy"
+                                    />
+                                  ) : (
+                                    <FiPaperclip aria-hidden="true" />
+                                  )}
+                                  <span>
+                                    {attachment.filename}
+                                    <small>
+                                      {(attachment.fileSize / (1024 * 1024)).toFixed(2)}{" "}
+                                      МБ
+                                    </small>
+                                  </span>
+                                </a>
+                              );
+                            })}
+
+                            {message.reactions?.length > 0 && (
+                              <div className={styles.reactionList}>
+                                {message.reactions.map((reaction) => (
+                                  <button
+                                    key={reaction.emoji}
+                                    type="button"
+                                    className={`${styles.reactionChip} ${
+                                      reaction.reactedByMe
+                                        ? styles.reactionChipActive
+                                        : ""
+                                    }`}
+                                    aria-pressed={reaction.reactedByMe}
+                                    onClick={() =>
+                                      toggleReaction(message.id, reaction.emoji)
+                                    }
+                                  >
+                                    {reaction.emoji} {reaction.count}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        <div className={styles.messageMetadata}>
+                          {message.edited_at && (
+                            <span className={styles.editedLabel}>изменено</span>
                           )}
-                        </time>
+                          <time>
+                            {new Date(message.created_at).toLocaleTimeString(
+                              "ru-RU",
+                              {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              },
+                            )}
+                          </time>
+                          {message.is_mine && (
+                            <span
+                              className={`${styles.messageStatus} ${
+                                message.is_read ? styles.messageStatusRead : ""
+                              }`}
+                              aria-label={
+                                message.is_read ? "Прочитано" : "Отправлено"
+                              }
+                              title={
+                                message.is_read ? "Прочитано" : "Отправлено"
+                              }
+                            >
+                              {message.is_read ? "✓✓" : "✓"}
+                            </span>
+                          )}
+                        </div>
                       </div>
+
+                      {editingMessageId !== message.id && (
+                        <details
+                          ref={(element) => {
+                            if (element) {
+                              messageActionRefs.current.set(message.id, element);
+                            } else {
+                              messageActionRefs.current.delete(message.id);
+                            }
+                          }}
+                          className={styles.messageActions}
+                        >
+                          <summary aria-label="Действия с сообщением">
+                            <FiMoreHorizontal aria-hidden="true" />
+                          </summary>
+                          <div className={styles.messageActionMenu}>
+                            {message.is_mine && message.content && (
+                              <>
+                              <button
+                                type="button"
+                                onClick={(event) => {
+                                  const actions = event.currentTarget.closest(
+                                    "details",
+                                  );
+                                  if (actions) {
+                                    actions.open = false;
+                                  }
+                                  setEditingMessageId(message.id);
+                                  setEditingMessageText(message.content);
+                                }}
+                              >
+                                <FiEdit2 aria-hidden="true" />
+                                Изменить
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => deleteMessage(message.id)}
+                              >
+                                <FiTrash2 aria-hidden="true" />
+                                Удалить
+                              </button>
+                              </>
+                            )}
+                            <div className={styles.quickReactions}>
+                              {emojiOptions.map((emoji) => (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  aria-label={`Поставить реакцию ${emoji}`}
+                                  onClick={() =>
+                                    toggleReaction(message.id, emoji)
+                                  }
+                                >
+                                  {emoji}
+                                </button>
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => togglePinnedMessage(message)}
+                            >
+                              {message.is_pinned ? "Открепить" : "Закрепить"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setForwardMessageId(message.id);
+                                setForwardTargetId("");
+                              }}
+                            >
+                              <FiCornerUpRight aria-hidden="true" />
+                              Переслать
+                            </button>
+                          </div>
+                        </details>
+                      )}
                     </div>
                   ))}
 
@@ -768,24 +1342,145 @@ export default function Commu() {
 
                 {error && <div className={styles.chatError}>{error}</div>}
 
+                {forwardMessageId && (
+                  <div className={styles.forwardDialog} role="dialog" aria-modal="true">
+                    <div className={styles.forwardDialogHeader}>
+                      <strong>Переслать сообщение</strong>
+                      <button
+                        type="button"
+                        onClick={() => setForwardMessageId(null)}
+                        aria-label="Закрыть"
+                      >
+                        <FiX />
+                      </button>
+                    </div>
+                    <select
+                      value={forwardTargetId}
+                      onChange={(event) => setForwardTargetId(event.target.value)}
+                      aria-label="Выберите диалог"
+                    >
+                      <option value="">Выберите диалог</option>
+                      {conversations
+                        .filter(
+                          (conversation) =>
+                            conversation.conversation_id !==
+                            activeConversation.conversation_id,
+                        )
+                        .map((conversation) => (
+                          <option
+                            key={conversation.conversation_id}
+                            value={conversation.conversation_id}
+                          >
+                            {conversation.username}
+                          </option>
+                        ))}
+                    </select>
+                    <button
+                      type="button"
+                      className={styles.forwardConfirm}
+                      disabled={!forwardTargetId}
+                      onClick={forwardMessage}
+                    >
+                      Переслать
+                    </button>
+                  </div>
+                )}
+
                 {/* Форма отправки сообщения */}
 
                 <form className={styles.chatInput} onSubmit={sendMessage}>
-                  <input
-                    value={messageText}
-                    onChange={(e) => setMessageText(e.target.value)}
-                    placeholder="Сообщение..."
-                    disabled={sending}
-                  />
+                  <div className={styles.composerToolbar}>
+                    <button
+                      type="button"
+                      className={styles.composerTool}
+                      onClick={() => setEmojiPickerOpen((open) => !open)}
+                      aria-label="Вставить эмодзи"
+                      aria-expanded={emojiPickerOpen}
+                    >
+                      <FiSmile />
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.composerTool}
+                      onClick={() => attachmentInputRef.current?.click()}
+                      aria-label="Прикрепить файл"
+                    >
+                      <FiPaperclip />
+                    </button>
+                    <input
+                      ref={attachmentInputRef}
+                      className={styles.fileInput}
+                      type="file"
+                      onChange={handleAttachmentSelect}
+                      disabled={sending}
+                    />
+                  </div>
 
-                  <button
-                    type="submit"
-                    className={styles.sendButton}
-                    disabled={sending || !messageText.trim()}
-                    aria-label="Отправить сообщение"
-                  >
-                    <FiSend />
-                  </button>
+                  {emojiPickerOpen && (
+                    <div className={styles.emojiPicker}>
+                      {emojiOptions.map((emoji) => (
+                        <button
+                          key={emoji}
+                          type="button"
+                          onClick={() => insertEmoji(emoji)}
+                          aria-label={`Вставить ${emoji}`}
+                        >
+                          {emoji}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {selectedAttachment && (
+                    <div className={styles.attachmentPreview}>
+                      <FiPaperclip aria-hidden="true" />
+                      <span>
+                        {selectedAttachment.name}
+                        <small>
+                          {(selectedAttachment.size / (1024 * 1024)).toFixed(2)}{" "}
+                          МБ
+                        </small>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedAttachment(null);
+                          if (attachmentInputRef.current) {
+                            attachmentInputRef.current.value = "";
+                          }
+                        }}
+                        aria-label="Убрать вложение"
+                      >
+                        <FiX />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className={styles.composerInputRow}>
+                    <textarea
+                      ref={composerRef}
+                      value={messageText}
+                      onChange={handleComposerChange}
+                      onKeyDown={handleComposerKeyDown}
+                      onBlur={() => updateTypingStatus(false)}
+                      placeholder="Напишите сообщение..."
+                      disabled={sending}
+                      maxLength={10_000}
+                      rows={1}
+                      aria-label="Сообщение"
+                    />
+
+                    <button
+                      type="submit"
+                      className={styles.sendButton}
+                      disabled={
+                        sending || (!messageText.trim() && !selectedAttachment)
+                      }
+                      aria-label="Отправить сообщение"
+                    >
+                      <FiSend />
+                    </button>
+                  </div>
                 </form>
               </div>
             ) : (
